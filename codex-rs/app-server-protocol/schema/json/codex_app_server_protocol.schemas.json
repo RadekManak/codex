@@ -6263,6 +6263,26 @@
           "properties": {
             "method": {
               "enum": [
+                "turn/backgroundResponse/updated"
+              ],
+              "title": "Turn/backgroundResponse/updatedNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/TurnBackgroundResponseUpdatedNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Turn/backgroundResponse/updatedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
                 "warning"
               ],
               "title": "WarningNotificationMethod",
@@ -8996,6 +9016,25 @@
           "rrule"
         ],
         "type": "object"
+      },
+      "BackgroundStatus": {
+        "description": "Lifecycle status of a background response, as reported by the Responses API.",
+        "enum": [
+          "queued",
+          "in_progress",
+          "completed",
+          "failed",
+          "incomplete",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "BackgroundWindow": {
+        "enum": [
+          "2h",
+          "8h"
+        ],
+        "type": "string"
       },
       "BedrockProviderId": {
         "enum": [
@@ -24124,7 +24163,8 @@
       "ThreadActiveFlag": {
         "enum": [
           "waitingOnApproval",
-          "waitingOnUserInput"
+          "waitingOnUserInput",
+          "waitingOnModel"
         ],
         "type": "string"
       },
@@ -30582,6 +30622,53 @@
           "items",
           "status"
         ],
+        "type": "object"
+      },
+      "TurnBackgroundResponseUpdatedNotification": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Progress of a Responses background request the turn is waiting on.",
+        "properties": {
+          "firstRequest": {
+            "description": "Whether this is the first request under the thread's continuation ID.",
+            "type": "boolean"
+          },
+          "responseId": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/definitions/v2/BackgroundStatus"
+          },
+          "submittedAt": {
+            "description": "Unix timestamp (in milliseconds) when the request was submitted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "targetAt": {
+            "description": "Unix timestamp (in milliseconds) when the completion window ends.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "window": {
+            "$ref": "#/definitions/v2/BackgroundWindow"
+          }
+        },
+        "required": [
+          "firstRequest",
+          "responseId",
+          "status",
+          "submittedAt",
+          "targetAt",
+          "threadId",
+          "turnId",
+          "window"
+        ],
+        "title": "TurnBackgroundResponseUpdatedNotification",
         "type": "object"
       },
       "TurnCompletedNotification": {

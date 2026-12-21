@@ -7,6 +7,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+use std::time::Duration;
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
@@ -33,6 +34,13 @@ impl BackgroundWindow {
             Self::EightHours => "background-8h",
         }
     }
+
+    pub const fn duration(self) -> Duration {
+        match self {
+            Self::TwoHours => Duration::from_secs(2 * 60 * 60),
+            Self::EightHours => Duration::from_secs(8 * 60 * 60),
+        }
+    }
 }
 
 /// Lifecycle status of a background response, as reported by the Responses API.
@@ -51,6 +59,20 @@ impl BackgroundStatus {
     pub const fn is_terminal(self) -> bool {
         !matches!(self, Self::Queued | Self::InProgress)
     }
+}
+
+/// Progress of a background response the turn is waiting on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct BackgroundResponseUpdatedEvent {
+    pub response_id: String,
+    pub window: BackgroundWindow,
+    /// Unix timestamp (in milliseconds) when the request was submitted.
+    pub submitted_at: i64,
+    /// Unix timestamp (in milliseconds) when the completion window ends.
+    pub target_at: i64,
+    pub status: BackgroundStatus,
+    /// Whether this is the first request under the thread's continuation ID.
+    pub first_request: bool,
 }
 
 #[cfg(test)]

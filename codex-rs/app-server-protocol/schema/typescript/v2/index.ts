@@ -717,6 +717,7 @@ export type { ToolSurface } from "./ToolSurface";
 export type { ToolsV2 } from "./ToolsV2";
 export type { TrustedContacts } from "./TrustedContacts";
 export type { Turn } from "./Turn";
+export type { TurnBackgroundResponseUpdatedNotification } from "./TurnBackgroundResponseUpdatedNotification";
 export type { TurnCompletedNotification } from "./TurnCompletedNotification";
 export type { TurnDiffUpdatedNotification } from "./TurnDiffUpdatedNotification";
 export type { TurnEnvironmentParams } from "./TurnEnvironmentParams";

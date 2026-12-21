@@ -8,12 +8,20 @@
 use super::Session;
 use super::step_settings::ResolvedStepSettings;
 use super::step_settings::StepSettings;
+use super::turn_context::TurnContext;
+use codex_api::BackgroundObserver;
 use codex_api::BackgroundRequest;
+use codex_api::PendingResponse;
 use codex_history::RolloutItem;
+use codex_protocol::background::BackgroundResponseUpdatedEvent;
 use codex_protocol::background::BackgroundWindow;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WorldStateItem;
 use serde::Deserialize;
+use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tokio_util::sync::CancellationToken;
 
 const KEY: &str = "codex_background";
@@ -65,7 +73,8 @@ pub(super) fn restore(session: &Session, items: &[RolloutItem]) {
 
 /// Background settings for a sampling request, or `None` without a window.
 pub(super) async fn request(
-    session: &Session,
+    session: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
     settings: &ResolvedStepSettings,
 ) -> Option<BackgroundRequest> {
     let window = settings.background?;
@@ -87,6 +96,42 @@ pub(super) async fn request(
         window,
         continuation_id: continuation.continuation_id.clone(),
         detach: state.detach.clone(),
+        observer: Some(observer(
+            Arc::clone(session),
+            Arc::clone(turn_context),
+            /*first_request*/ created,
+        )),
+    })
+}
+
+/// Reports each state of a pending response as a turn event.
+fn observer(
+    session: Arc<Session>,
+    turn_context: Arc<TurnContext>,
+    first_request: bool,
+) -> BackgroundObserver {
+    Arc::new(move |pending: PendingResponse| {
+        let session = Arc::clone(&session);
+        let turn_context = Arc::clone(&turn_context);
+        Box::pin(async move {
+            let event = BackgroundResponseUpdatedEvent {
+                response_id: pending.id,
+                window: pending.window,
+                submitted_at: unix_ms(pending.submitted_at),
+                target_at: unix_ms(pending.submitted_at + pending.window.duration()),
+                status: pending.status,
+                first_request,
+            };
+            session
+                .send_event(&turn_context, EventMsg::BackgroundResponseUpdated(event))
+                .await;
+        })
+    })
+}
+
+fn unix_ms(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
+        i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
     })
 }
 

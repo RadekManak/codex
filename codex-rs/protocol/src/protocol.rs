@@ -1583,6 +1583,9 @@ pub enum EventMsg {
     /// Backend indicates that response output is waiting on a safety review.
     SafetyBuffering(SafetyBufferingEvent),
 
+    /// A Responses background request changed state or was polled.
+    BackgroundResponseUpdated(crate::background::BackgroundResponseUpdatedEvent),
+
     /// Conversation history was compacted (either automatically or manually).
     ContextCompacted(ContextCompactedEvent),
 

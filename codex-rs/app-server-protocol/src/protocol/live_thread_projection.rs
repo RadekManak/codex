@@ -10,6 +10,7 @@ use crate::protocol::v2::ThreadItem;
 use crate::protocol::v2::ThreadItemEntry;
 use crate::protocol::v2::ThreadItemPayload;
 use crate::protocol::v2::Turn;
+use crate::protocol::v2::TurnBackgroundResponseUpdatedNotification;
 use crate::protocol::v2::TurnItemsView;
 use crate::protocol::v2::TurnStartedNotification;
 use crate::protocol::v2::TurnStatus;
@@ -175,6 +176,16 @@ impl LiveThreadProjection {
                     turn.turn.error = Some(notification.error.clone());
                 }
             }
+            ServerNotification::TurnBackgroundResponseUpdated(notification) => {
+                if let Some(turn) = self
+                    .current_turn
+                    .as_mut()
+                    .filter(|turn| turn.event_turn_id == notification.turn_id)
+                {
+                    turn.background_response =
+                        (!notification.status.is_terminal()).then(|| notification.clone());
+                }
+            }
             // These notifications do not change fields represented by ThreadItem. All other
             // notifications are unrelated to live item snapshots.
             _ => {}
@@ -189,6 +200,13 @@ impl LiveThreadProjection {
             event_turn_id,
             self.retention != ItemRetention::InProgressOnly,
         ));
+    }
+
+    /// The background response the current turn is still waiting on.
+    pub fn pending_background_response(
+        &self,
+    ) -> Option<&TurnBackgroundResponseUpdatedNotification> {
+        self.current_turn.as_ref()?.background_response.as_ref()
     }
 
     pub fn current_turn_id(&self) -> Option<&str> {
@@ -306,6 +324,7 @@ struct LiveTurn {
     item_index: TurnItemIndex,
     evictable_agent_message_id: Option<String>,
     evicted_agent_message_ids: HashSet<String>,
+    background_response: Option<TurnBackgroundResponseUpdatedNotification>,
 }
 
 impl LiveTurn {
@@ -335,6 +354,7 @@ impl LiveTurn {
             item_index: TurnItemIndex::default(),
             evictable_agent_message_id: None,
             evicted_agent_message_ids: HashSet::new(),
+            background_response: None,
         }
     }
 

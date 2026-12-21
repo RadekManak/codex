@@ -1388,6 +1388,20 @@ async fn handle_pending_thread_resume_request(
             .send_server_notification_to_connections(&[connection_id], notification)
             .await;
     }
+    let background_response = thread_state
+        .lock()
+        .await
+        .live_thread_projection()
+        .pending_background_response()
+        .cloned();
+    if let Some(notification) = background_response {
+        outgoing
+            .send_server_notification_to_connections(
+                &[connection_id],
+                ServerNotification::TurnBackgroundResponseUpdated(notification),
+            )
+            .await;
+    }
     // Warm metadata-only resumes skip history reconstruction. Cold paginated children can
     // replay usage using attribution captured before the listener was attached.
     if let Some(token_usage_turn_id) = token_usage_turn_id {

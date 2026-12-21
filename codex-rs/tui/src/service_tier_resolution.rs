@@ -69,7 +69,9 @@ pub(crate) fn launch_service_tier(
 ) -> Option<Option<String>> {
     tier.filter(|tier| {
         tier.as_deref().is_none_or(|tier| {
-            tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || features.service_tier_enabled(tier)
+            tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE
+                || is_background_window(tier)
+                || features.service_tier_enabled(tier)
         })
     })
     .or_else(|| configured_service_tier(/*tier*/ None, fast_default_opt_out).map(Some))
@@ -83,7 +85,9 @@ pub(crate) fn effective_service_tier(
     models: &[ModelPreset],
 ) -> Option<String> {
     let configured = configured_service_tier(tier, fast_default_opt_out);
-    if configured.as_deref() == Some(ServiceTier::Flex.request_value()) {
+    if configured.as_deref() == Some(ServiceTier::Flex.request_value())
+        || configured.as_deref().is_some_and(is_background_window)
+    {
         return configured;
     }
     let Some(preset) = models.iter().find(|preset| preset.model == model) else {
@@ -130,6 +134,11 @@ pub(crate) fn model_supports_service_tier(model: &ModelPreset, service_tier: &st
         .service_tiers
         .iter()
         .any(|tier| tier.id == service_tier)
+}
+
+/// Background completion windows apply to any model, so the model catalog does not list them.
+fn is_background_window(tier: &str) -> bool {
+    codex_protocol::background::BackgroundWindow::from_service_tier(tier).is_some()
 }
 
 pub(crate) fn normalize_tier(tier: &str) -> String {

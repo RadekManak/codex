@@ -490,6 +490,20 @@ class AutomationSnapshot(BaseModel):
     rrule: str
 
 
+class BackgroundStatus(Enum):
+    queued = "queued"
+    in_progress = "in_progress"
+    completed = "completed"
+    failed = "failed"
+    incomplete = "incomplete"
+    cancelled = "cancelled"
+
+
+class BackgroundWindow(Enum):
+    field_2h = "2h"
+    field_8h = "8h"
+
+
 class BedrockProviderId(Enum):
     amazon_bedrock = "amazon-bedrock"
     amazon_bedrock_runtime = "amazon-bedrock-runtime"
@@ -5783,6 +5797,7 @@ class TextRange(BaseModel):
 class ThreadActiveFlag(Enum):
     waiting_on_approval = "waitingOnApproval"
     waiting_on_user_input = "waitingOnUserInput"
+    waiting_on_model = "waitingOnModel"
 
 
 class ThreadApproveGuardianDeniedActionParams(BaseModel):
@@ -7650,6 +7665,38 @@ class ComputerUseToolSurface(BaseModel):
 class TrustedContacts(Enum):
     check = "check"
     skip = "skip"
+
+
+class TurnBackgroundResponseUpdatedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    first_request: Annotated[
+        bool,
+        Field(
+            alias="firstRequest",
+            description="Whether this is the first request under the thread's continuation ID.",
+        ),
+    ]
+    response_id: Annotated[str, Field(alias="responseId")]
+    status: BackgroundStatus
+    submitted_at: Annotated[
+        int,
+        Field(
+            alias="submittedAt",
+            description="Unix timestamp (in milliseconds) when the request was submitted.",
+        ),
+    ]
+    target_at: Annotated[
+        int,
+        Field(
+            alias="targetAt",
+            description="Unix timestamp (in milliseconds) when the completion window ends.",
+        ),
+    ]
+    thread_id: Annotated[str, Field(alias="threadId")]
+    turn_id: Annotated[str, Field(alias="turnId")]
+    window: BackgroundWindow
 
 
 class TurnDiffUpdatedNotification(BaseModel):
@@ -11244,6 +11291,24 @@ class TurnModerationMetadataServerNotification(BaseModel):
         Literal["turn/moderationMetadata"], Field(title="Turn/moderationMetadataNotificationMethod")
     ]
     params: TurnModerationMetadataNotification
+
+
+class TurnBackgroundResponseUpdatedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["turn/backgroundResponse/updated"],
+        Field(title="Turn/backgroundResponse/updatedNotificationMethod"),
+    ]
+    params: TurnBackgroundResponseUpdatedNotification
 
 
 class WarningServerNotification(BaseModel):
@@ -15813,6 +15878,7 @@ class ServerNotification(
         | ModelProviderAuthRecoveryCompletedServerNotification
         | TurnModerationMetadataServerNotification
         | ModelSafetyBufferingUpdatedServerNotification
+        | TurnBackgroundResponseUpdatedServerNotification
         | WarningServerNotification
         | GuardianWarningServerNotification
         | DeprecationNoticeServerNotification
@@ -15905,6 +15971,7 @@ class ServerNotification(
         | ModelProviderAuthRecoveryCompletedServerNotification
         | TurnModerationMetadataServerNotification
         | ModelSafetyBufferingUpdatedServerNotification
+        | TurnBackgroundResponseUpdatedServerNotification
         | WarningServerNotification
         | GuardianWarningServerNotification
         | DeprecationNoticeServerNotification

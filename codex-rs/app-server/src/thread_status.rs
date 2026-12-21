@@ -166,6 +166,7 @@ impl ThreadWatchManager {
             runtime.running = false;
             runtime.pending_permission_requests = 0;
             runtime.pending_user_input_requests = 0;
+            runtime.waiting_on_model = false;
             runtime.is_loaded = false;
         })
         .await;
@@ -176,6 +177,7 @@ impl ThreadWatchManager {
             runtime.running = false;
             runtime.pending_permission_requests = 0;
             runtime.pending_user_input_requests = 0;
+            runtime.waiting_on_model = false;
             runtime.has_system_error = true;
         })
         .await;
@@ -186,6 +188,14 @@ impl ThreadWatchManager {
             runtime.running = false;
             runtime.pending_permission_requests = 0;
             runtime.pending_user_input_requests = 0;
+            runtime.waiting_on_model = false;
+        })
+        .await;
+    }
+
+    pub(crate) async fn note_waiting_on_model(&self, thread_id: &str, waiting: bool) {
+        self.update_runtime_for_thread(thread_id, move |runtime| {
+            runtime.waiting_on_model = waiting;
         })
         .await;
     }
@@ -435,6 +445,7 @@ struct RuntimeFacts {
     running: bool,
     pending_permission_requests: u32,
     pending_user_input_requests: u32,
+    waiting_on_model: bool,
     has_system_error: bool,
 }
 
@@ -449,6 +460,9 @@ fn loaded_thread_status(runtime: &RuntimeFacts) -> ThreadStatus {
     }
     if runtime.pending_user_input_requests > 0 {
         active_flags.push(ThreadActiveFlag::WaitingOnUserInput);
+    }
+    if runtime.waiting_on_model {
+        active_flags.push(ThreadActiveFlag::WaitingOnModel);
     }
 
     if runtime.running || !active_flags.is_empty() {

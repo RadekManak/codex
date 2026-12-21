@@ -409,6 +409,7 @@ impl ChatWidget {
     pub(crate) fn set_model(&mut self, model: &str) {
         let was_paused = self.paused_daybreak_model().is_some();
         if model != self.current_model() {
+            self.warn_if_background_window_unsupported(model);
             if self.current_model() == crate::model_catalog::LUNA_RESERVE_MODEL {
                 self.clear_reserve_return();
             } else {

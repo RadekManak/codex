@@ -24,12 +24,14 @@ use codex_protocol::background::BackgroundStatus;
 use codex_protocol::background::BackgroundWindow;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
 use http::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use tokio::sync::mpsc;
@@ -41,8 +43,11 @@ const FIRST_POLL: Duration = Duration::from_secs(2);
 const FIRST_POLL: Duration = Duration::from_millis(10);
 const MAX_POLL: Duration = Duration::from_secs(60);
 
+/// Receives the pending response after submission and after every poll.
+pub type BackgroundObserver = Arc<dyn Fn(PendingResponse) -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// Per-request background settings chosen by the thread.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BackgroundRequest {
     pub window: BackgroundWindow,
     /// Follow-ups that reuse this ID get queue priority.
@@ -50,6 +55,7 @@ pub struct BackgroundRequest {
     /// Once cancelled, dropping the stream leaves the response running for a
     /// later process to collect. Otherwise dropping the stream cancels it.
     pub detach: CancellationToken,
+    pub observer: Option<BackgroundObserver>,
 }
 
 /// A submitted background response that has not been delivered yet.
@@ -189,6 +195,7 @@ impl<T: HttpTransport + 'static> ResponsesClient<T> {
             client: self,
             submission,
             detach: background.detach,
+            observer: background.observer,
             tx_event,
         };
         tokio::spawn(poller.run(pending, response));
@@ -248,6 +255,7 @@ struct Poller<T: HttpTransport> {
     client: ResponsesClient<T>,
     submission: Submission,
     detach: CancellationToken,
+    observer: Option<BackgroundObserver>,
     tx_event: mpsc::Sender<Result<ResponseEvent, ApiError>>,
 }
 
@@ -255,6 +263,7 @@ impl<T: HttpTransport + 'static> Poller<T> {
     async fn run(self, mut pending: PendingResponse, mut response: Value) {
         let mut delay = FIRST_POLL;
         let mut resubmitted = false;
+        self.notify(&pending).await;
         while !pending.status.is_terminal() {
             let fetched = tokio::select! {
                 biased;
@@ -267,6 +276,7 @@ impl<T: HttpTransport + 'static> Poller<T> {
                     Some(status) => {
                         pending.status = status;
                         response = next;
+                        self.notify(&pending).await;
                         continue;
                     }
                     None => unknown_status(&next),
@@ -279,6 +289,7 @@ impl<T: HttpTransport + 'static> Poller<T> {
                             pending = submitted.pending;
                             response = submitted.response;
                             delay = FIRST_POLL;
+                            self.notify(&pending).await;
                             continue;
                         }
                         Err(err) => err,
@@ -296,6 +307,12 @@ impl<T: HttpTransport + 'static> Poller<T> {
             if self.tx_event.send(event).await.is_err() {
                 return;
             }
+        }
+    }
+
+    async fn notify(&self, pending: &PendingResponse) {
+        if let Some(observer) = &self.observer {
+            observer(pending.clone()).await;
         }
     }
 

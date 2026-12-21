@@ -1,0 +1,68 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BackgroundStatus": {
+      "description": "Lifecycle status of a background response, as reported by the Responses API.",
+      "enum": [
+        "queued",
+        "in_progress",
+        "completed",
+        "failed",
+        "incomplete",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "BackgroundWindow": {
+      "enum": [
+        "2h",
+        "8h"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Progress of a Responses background request the turn is waiting on.",
+  "properties": {
+    "firstRequest": {
+      "description": "Whether this is the first request under the thread's continuation ID.",
+      "type": "boolean"
+    },
+    "responseId": {
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/definitions/BackgroundStatus"
+    },
+    "submittedAt": {
+      "description": "Unix timestamp (in milliseconds) when the request was submitted.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "targetAt": {
+      "description": "Unix timestamp (in milliseconds) when the completion window ends.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "threadId": {
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    },
+    "window": {
+      "$ref": "#/definitions/BackgroundWindow"
+    }
+  },
+  "required": [
+    "firstRequest",
+    "responseId",
+    "status",
+    "submittedAt",
+    "targetAt",
+    "threadId",
+    "turnId",
+    "window"
+  ],
+  "title": "TurnBackgroundResponseUpdatedNotification",
+  "type": "object"
+}

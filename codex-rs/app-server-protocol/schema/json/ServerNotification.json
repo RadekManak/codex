@@ -819,6 +819,25 @@
       ],
       "type": "string"
     },
+    "BackgroundStatus": {
+      "description": "Lifecycle status of a background response, as reported by the Responses API.",
+      "enum": [
+        "queued",
+        "in_progress",
+        "completed",
+        "failed",
+        "incomplete",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "BackgroundWindow": {
+      "enum": [
+        "2h",
+        "8h"
+      ],
+      "type": "string"
+    },
     "BlockReason": {
       "oneOf": [
         {
@@ -4891,7 +4910,8 @@
     "ThreadActiveFlag": {
       "enum": [
         "waitingOnApproval",
-        "waitingOnUserInput"
+        "waitingOnUserInput",
+        "waitingOnModel"
       ],
       "type": "string"
     },
@@ -7370,6 +7390,51 @@
       ],
       "type": "object"
     },
+    "TurnBackgroundResponseUpdatedNotification": {
+      "description": "Progress of a Responses background request the turn is waiting on.",
+      "properties": {
+        "firstRequest": {
+          "description": "Whether this is the first request under the thread's continuation ID.",
+          "type": "boolean"
+        },
+        "responseId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/BackgroundStatus"
+        },
+        "submittedAt": {
+          "description": "Unix timestamp (in milliseconds) when the request was submitted.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "targetAt": {
+          "description": "Unix timestamp (in milliseconds) when the completion window ends.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/definitions/BackgroundWindow"
+        }
+      },
+      "required": [
+        "firstRequest",
+        "responseId",
+        "status",
+        "submittedAt",
+        "targetAt",
+        "threadId",
+        "turnId",
+        "window"
+      ],
+      "type": "object"
+    },
     "TurnCompletedNotification": {
       "properties": {
         "threadId": {
@@ -9348,6 +9413,26 @@
         "params"
       ],
       "title": "Model/safetyBuffering/updatedNotification",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "turn/backgroundResponse/updated"
+          ],
+          "title": "Turn/backgroundResponse/updatedNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TurnBackgroundResponseUpdatedNotification"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Turn/backgroundResponse/updatedNotification",
       "type": "object"
     },
     {

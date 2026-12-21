@@ -45,6 +45,7 @@ pub enum SlashCommand {
     Voice,
     Goal,
     Persistent,
+    Background,
     Agents,
     Dot,
     Side,
@@ -147,6 +148,7 @@ impl SlashCommand {
             SlashCommand::MemoryDrop => "DO NOT USE",
             SlashCommand::MemoryUpdate => "DO NOT USE",
             SlashCommand::Model => "choose what model and reasoning effort to use",
+            SlashCommand::Background => "let this thread wait up to 2h or 8h for cheaper responses",
             SlashCommand::Presets => "run or save reusable prompts and slash commands",
             SlashCommand::Daybreak => "turn Daybreak on or off",
             SlashCommand::Ide => {
@@ -190,6 +192,7 @@ impl SlashCommand {
             self,
             SlashCommand::Review
                 | SlashCommand::Model
+                | SlashCommand::Background
                 | SlashCommand::Permissions
                 | SlashCommand::Title
                 | SlashCommand::Statusline
@@ -314,6 +317,7 @@ impl SlashCommand {
             | SlashCommand::New
             | SlashCommand::Resume
             | SlashCommand::Model
+            | SlashCommand::Background
             | SlashCommand::Presets
             | SlashCommand::Daybreak
             | SlashCommand::Permissions

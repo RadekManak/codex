@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 use tracing::instrument;
 
 mod background;
+pub use background::BackgroundObserver;
 pub use background::BackgroundRequest;
 pub use background::PendingResponse;
 

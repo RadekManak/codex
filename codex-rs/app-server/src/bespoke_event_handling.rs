@@ -72,6 +72,7 @@ use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_app_server_protocol::ToolRequestUserInputQuestion;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
 use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnBackgroundResponseUpdatedNotification;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnDiffUpdatedNotification;
 use codex_app_server_protocol::TurnError;
@@ -453,6 +454,27 @@ pub(crate) async fn apply_bespoke_event_handling(
                     notification,
                 ))
                 .await;
+        }
+        EventMsg::BackgroundResponseUpdated(event) => {
+            thread_watch_manager
+                .note_waiting_on_model(&conversation_id.to_string(), !event.status.is_terminal())
+                .await;
+            let notification = TurnBackgroundResponseUpdatedNotification {
+                thread_id: conversation_id.to_string(),
+                turn_id: event_turn_id.clone(),
+                response_id: event.response_id,
+                window: event.window,
+                submitted_at: event.submitted_at,
+                target_at: event.target_at,
+                status: event.status,
+                first_request: event.first_request,
+            };
+            track_and_send_thread_notification(
+                &thread_state,
+                &outgoing,
+                ServerNotification::TurnBackgroundResponseUpdated(notification),
+            )
+            .await;
         }
         EventMsg::RealtimeConversationStarted(event) => {
             let notification = ThreadRealtimeStartedNotification {

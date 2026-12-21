@@ -2886,6 +2886,7 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
         | EventMsg::ModelVerification(_)
         | EventMsg::TurnModerationMetadata(_)
         | EventMsg::SafetyBuffering(_)
+        | EventMsg::BackgroundResponseUpdated(_)
         | EventMsg::ContextCompacted(_)
         | EventMsg::ThreadRolledBack(_)
         | EventMsg::TurnStarted(_)
@@ -3379,7 +3380,8 @@ async fn try_run_sampling_request(
     let mut resampling = crate::guardian::ResponseResampling::new(&sess, &prompt);
     let interrupt_at_boundary = SamplingInterrupt::enabled(&turn_context);
     let wait_for_output = audio_recovery.wait_for_output();
-    let background = super::background::request(&sess, &step_context.settings).await;
+    let background =
+        super::background::request(&sess, &step_context.turn, &step_context.settings).await;
     let mut stream_request = async |prompt: Arc<Prompt>| {
         let send = client_session
             .open_model_response(

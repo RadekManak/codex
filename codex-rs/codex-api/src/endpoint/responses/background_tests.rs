@@ -34,6 +34,7 @@ fn background() -> BackgroundRequest {
         window: BackgroundWindow::TwoHours,
         continuation_id: "thread-1".into(),
         detach: CancellationToken::new(),
+        observer: None,
     }
 }
 
@@ -239,9 +240,39 @@ async fn polls_until_finished_and_delivers_output_once() {
     .await;
     mount(&server, "GET", poll, 1, json_response(completed("resp_1"))).await;
 
-    let events = drain(start(&server, CancellationToken::new()).await).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observer: BackgroundObserver = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |pending: PendingResponse| {
+            seen.lock().expect("observer lock").push(pending.status);
+            Box::pin(async {})
+        })
+    };
+    let stream = client(&server)
+        .stream_request_with_background(
+            request(),
+            ResponsesOptions::default(),
+            Some(BackgroundRequest {
+                observer: Some(observer),
+                ..background()
+            }),
+            |_| {},
+        )
+        .await
+        .expect("submit background request");
+
+    let events = drain(stream).await;
 
     assert_eq!(names(&events), vec!["created", "item", "completed"]);
+    assert_eq!(
+        *seen.lock().expect("observer lock"),
+        vec![
+            BackgroundStatus::Queued,
+            BackgroundStatus::InProgress,
+            BackgroundStatus::InProgress,
+            BackgroundStatus::Completed,
+        ]
+    );
     assert_eq!(count(&server, "GET", poll).await, 4);
     assert_eq!(count(&server, "POST", "/v1/responses").await, 1);
 }

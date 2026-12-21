@@ -152,6 +152,13 @@ impl ChatWidget {
     }
 
     fn set_service_tier_selection(&mut self, service_tier: Option<String>) {
+        self.set_thread_service_tier(service_tier.clone());
+        self.app_event_tx
+            .send(AppEvent::PersistServiceTierSelection { service_tier });
+    }
+
+    /// Changes the current thread's tier without saving it as the default for new threads.
+    pub(super) fn set_thread_service_tier(&mut self, service_tier: Option<String>) {
         self.set_service_tier(service_tier.clone());
         self.app_event_tx
             .send(AppEvent::CodexOp(AppCommand::override_turn_context(
@@ -163,11 +170,9 @@ impl ChatWidget {
                 /*model*/ None,
                 /*effort*/ None,
                 /*summary*/ None,
-                Some(service_tier.clone()),
+                Some(service_tier),
                 /*collaboration_mode*/ None,
             )));
-        self.app_event_tx
-            .send(AppEvent::PersistServiceTierSelection { service_tier });
     }
 
     fn current_model_fast_service_tier(&self) -> Option<ServiceTierCommand> {

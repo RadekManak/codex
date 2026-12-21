@@ -417,6 +417,9 @@ impl ChatWidget {
             ServerNotification::ModelSafetyBufferingUpdated(notification) => {
                 self.on_model_safety_buffering_updated(notification, replay_kind)
             }
+            ServerNotification::TurnBackgroundResponseUpdated(notification) => {
+                self.on_background_response_updated(notification)
+            }
             ServerNotification::TurnModerationMetadata(notification) => {
                 if !from_replay {
                     safety_recourse::on_metadata(self, notification);
