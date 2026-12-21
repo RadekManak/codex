@@ -29,6 +29,7 @@ use tracing::instrument;
 
 mod background;
 pub use background::BackgroundRequest;
+pub use background::PendingResponse;
 
 pub struct ResponsesClient<T: HttpTransport> {
     session: EndpointSession<T>,

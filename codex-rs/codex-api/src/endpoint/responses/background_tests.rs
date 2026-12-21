@@ -1,6 +1,11 @@
 use super::*;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
 
 fn request() -> ResponsesApiRequest {
     ResponsesApiRequest {
@@ -28,6 +33,7 @@ fn background() -> BackgroundRequest {
     BackgroundRequest {
         window: BackgroundWindow::TwoHours,
         continuation_id: "thread-1".into(),
+        detach: CancellationToken::new(),
     }
 }
 
@@ -94,7 +100,7 @@ fn completed_response_replays_each_finished_item_once() {
         "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
     });
 
-    let events = terminal_events(Status::Completed, response);
+    let events = terminal_events(BackgroundStatus::Completed, response);
 
     assert_eq!(names(&events), vec!["created", "item", "completed"]);
 }
@@ -110,11 +116,328 @@ fn failed_and_cancelled_responses_end_without_retry() {
     let cancelled = json!({"id": "resp_2", "status": "cancelled", "output": []});
 
     assert_eq!(
-        names(&terminal_events(Status::Failed, failed)),
+        names(&terminal_events(BackgroundStatus::Failed, failed)),
         vec!["created", "final error"]
     );
     assert_eq!(
-        names(&terminal_events(Status::Cancelled, cancelled)),
+        names(&terminal_events(BackgroundStatus::Cancelled, cancelled)),
         vec!["created", "final error"]
+    );
+}
+
+#[derive(Clone, Default)]
+struct NoAuth;
+
+impl crate::AuthProvider for NoAuth {
+    fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), crate::AuthError> {
+        Ok(())
+    }
+}
+
+fn client(server: &MockServer) -> ResponsesClient<codex_http_client::ReqwestTransport> {
+    let transport = codex_http_client::ReqwestTransport::from_http_client(
+        codex_http_client::HttpClientBuilder::new()
+            .build_direct()
+            .expect("http client"),
+    );
+    let provider = crate::Provider {
+        name: "test".to_string(),
+        base_url: format!("{}/v1", server.uri()),
+        query_params: None,
+        headers: HeaderMap::new(),
+        retry: crate::RetryConfig {
+            max_attempts: 1,
+            base_delay: Duration::from_millis(1),
+            retry_429: false,
+            retry_5xx: false,
+            retry_transport: false,
+        },
+        stream_idle_timeout: Duration::from_secs(5),
+    };
+    ResponsesClient::new(transport, provider, std::sync::Arc::new(NoAuth))
+}
+
+fn state(id: &str, status: &str) -> Value {
+    json!({"id": id, "status": status, "output": []})
+}
+
+fn completed(id: &str) -> Value {
+    json!({
+        "id": id,
+        "status": "completed",
+        "output": [message("completed")],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    })
+}
+
+async fn mount(server: &MockServer, verb: &str, url: &str, times: u64, response: ResponseTemplate) {
+    Mock::given(method(verb))
+        .and(path(url))
+        .respond_with(response)
+        .up_to_n_times(times)
+        .mount(server)
+        .await;
+}
+
+fn json_response(body: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(body)
+}
+
+async fn start(server: &MockServer, detach: CancellationToken) -> ResponseStream {
+    client(server)
+        .stream_request_with_background(
+            request(),
+            ResponsesOptions::default(),
+            Some(BackgroundRequest {
+                detach,
+                ..background()
+            }),
+            |_| {},
+        )
+        .await
+        .expect("submit background request")
+}
+
+async fn drain(mut stream: ResponseStream) -> Vec<Result<ResponseEvent, ApiError>> {
+    let mut events = Vec::new();
+    while let Some(event) = stream.rx_event.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+async fn count(server: &MockServer, verb: &str, url: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("request recording enabled")
+        .iter()
+        .filter(|request| request.method.as_str() == verb && request.url.path() == url)
+        .count()
+}
+
+#[tokio::test]
+async fn polls_until_finished_and_delivers_output_once() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    let poll = "/v1/responses/resp_1";
+    mount(&server, "GET", poll, 1, ResponseTemplate::new(503)).await;
+    mount(
+        &server,
+        "GET",
+        poll,
+        2,
+        json_response(state("resp_1", "in_progress")),
+    )
+    .await;
+    mount(&server, "GET", poll, 1, json_response(completed("resp_1"))).await;
+
+    let events = drain(start(&server, CancellationToken::new()).await).await;
+
+    assert_eq!(names(&events), vec!["created", "item", "completed"]);
+    assert_eq!(count(&server, "GET", poll).await, 4);
+    assert_eq!(count(&server, "POST", "/v1/responses").await, 1);
+}
+
+#[tokio::test]
+async fn expired_response_is_submitted_once_more() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_2", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_1",
+        1,
+        ResponseTemplate::new(404),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_2",
+        1,
+        json_response(completed("resp_2")),
+    )
+    .await;
+
+    let events = drain(start(&server, CancellationToken::new()).await).await;
+
+    assert_eq!(names(&events), vec!["created", "item", "completed"]);
+    assert_eq!(count(&server, "POST", "/v1/responses").await, 2);
+}
+
+#[tokio::test]
+async fn second_expiry_fails_without_another_submission() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_2", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_1",
+        1,
+        ResponseTemplate::new(404),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_2",
+        1,
+        ResponseTemplate::new(404),
+    )
+    .await;
+
+    let events = drain(start(&server, CancellationToken::new()).await).await;
+
+    assert_eq!(names(&events), vec!["final error"]);
+    assert_eq!(count(&server, "POST", "/v1/responses").await, 2);
+}
+
+#[tokio::test]
+async fn failed_poll_ends_without_resubmitting() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    let failed = json!({
+        "id": "resp_1",
+        "status": "failed",
+        "output": [],
+        "error": {"code": "server_error", "message": "boom"},
+    });
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_1",
+        1,
+        json_response(failed),
+    )
+    .await;
+
+    let events = drain(start(&server, CancellationToken::new()).await).await;
+
+    assert_eq!(names(&events), vec!["created", "final error"]);
+    assert_eq!(count(&server, "POST", "/v1/responses").await, 1);
+}
+
+async fn wait_for(server: &MockServer, verb: &str, url: &str) -> usize {
+    for _ in 0..100 {
+        let seen = count(server, verb, url).await;
+        if seen > 0 {
+            return seen;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    0
+}
+
+#[tokio::test]
+async fn dropping_the_stream_cancels_the_response() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_1",
+        1000,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses/resp_1/cancel",
+        1,
+        json_response(state("resp_1", "cancelled")),
+    )
+    .await;
+
+    drop(start(&server, CancellationToken::new()).await);
+
+    assert_eq!(
+        wait_for(&server, "POST", "/v1/responses/resp_1/cancel").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn detached_stream_leaves_the_response_running() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_1",
+        1000,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    let detach = CancellationToken::new();
+
+    let stream = start(&server, detach.clone()).await;
+    wait_for(&server, "GET", "/v1/responses/resp_1").await;
+    detach.cancel();
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(
+        count(&server, "POST", "/v1/responses/resp_1/cancel").await,
+        0
     );
 }

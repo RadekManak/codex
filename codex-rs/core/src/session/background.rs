@@ -14,6 +14,7 @@ use codex_protocol::background::BackgroundWindow;
 use codex_protocol::protocol::WorldStateItem;
 use serde::Deserialize;
 use std::sync::OnceLock;
+use tokio_util::sync::CancellationToken;
 
 const KEY: &str = "codex_background";
 
@@ -25,6 +26,9 @@ struct Continuation {
 #[derive(Default)]
 struct ThreadBackground {
     continuation: OnceLock<Continuation>,
+    /// Cancelled when the thread should leave its pending responses running
+    /// rather than cancel them as an interrupt does.
+    detach: CancellationToken,
 }
 
 /// Whether the thread's settings select a window. Such threads never use WebSockets.
@@ -55,6 +59,7 @@ pub(super) fn restore(session: &Session, items: &[RolloutItem]) {
         .session_extension_data
         .insert(ThreadBackground {
             continuation: continuation.map(OnceLock::from).unwrap_or_default(),
+            detach: CancellationToken::new(),
         });
 }
 
@@ -81,6 +86,7 @@ pub(super) async fn request(
     Some(BackgroundRequest {
         window,
         continuation_id: continuation.continuation_id.clone(),
+        detach: state.detach.clone(),
     })
 }
 

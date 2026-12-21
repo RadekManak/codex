@@ -35,6 +35,24 @@ impl BackgroundWindow {
     }
 }
 
+/// Lifecycle status of a background response, as reported by the Responses API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
+    Incomplete,
+    Cancelled,
+}
+
+impl BackgroundStatus {
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Queued | Self::InProgress)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

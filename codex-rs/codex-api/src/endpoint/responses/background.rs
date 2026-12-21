@@ -1,5 +1,5 @@
-//! Responses API background mode: submit without streaming, then deliver the
-//! finished Response as the stream events Codex already consumes.
+//! Responses API background mode: submit without streaming, poll until the
+//! response finishes, then deliver it as the stream events Codex already consumes.
 
 use super::ResponsesClient;
 use super::ResponsesOptions;
@@ -20,22 +20,45 @@ use codex_client::HttpTransport;
 use codex_client::RequestCompression;
 use codex_client::TransportError;
 use codex_http_client::CodexHeaderMap;
+use codex_protocol::background::BackgroundStatus;
 use codex_protocol::background::BackgroundWindow;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use futures::TryStreamExt;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
+use http::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
+use std::time::Duration;
+use std::time::SystemTime;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[cfg(not(test))]
+const FIRST_POLL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const FIRST_POLL: Duration = Duration::from_millis(10);
+const MAX_POLL: Duration = Duration::from_secs(60);
 
 /// Per-request background settings chosen by the thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BackgroundRequest {
     pub window: BackgroundWindow,
     /// Follow-ups that reuse this ID get queue priority.
     pub continuation_id: String,
+    /// Once cancelled, dropping the stream leaves the response running for a
+    /// later process to collect. Otherwise dropping the stream cancels it.
+    pub detach: CancellationToken,
+}
+
+/// A submitted background response that has not been delivered yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingResponse {
+    pub id: String,
+    pub window: BackgroundWindow,
+    pub submitted_at: SystemTime,
+    pub status: BackgroundStatus,
 }
 
 #[derive(Serialize)]
@@ -118,6 +141,12 @@ impl Submission {
     }
 }
 
+struct Submitted {
+    pending: PendingResponse,
+    response: Value,
+    request_id: Option<String>,
+}
+
 impl<T: HttpTransport + 'static> ResponsesClient<T> {
     /// Streams `request`, or submits it in background mode when `background` is set.
     ///
@@ -150,33 +179,33 @@ impl<T: HttpTransport + 'static> ResponsesClient<T> {
     ) -> Result<ResponseStream, ApiError> {
         let submission = Submission::new(request, options, &background)?;
         on_encoded(submission.body.shared_bytes());
-        let (response, upstream_request_id) = self.submit(&submission).await?;
+        let Submitted {
+            pending,
+            response,
+            request_id,
+        } = self.submit(&submission, background.window).await?;
         let (tx_event, rx_event) = mpsc::channel(16);
-        tokio::spawn(async move {
-            let events = match response_status(&response) {
-                Some(status) if status.is_terminal() => terminal_events(status, response),
-                _ => vec![Err(ApiError::InvalidRequest {
-                    message: format!(
-                        "Background response {} has not finished.",
-                        response_id(&response)
-                    ),
-                })],
-            };
-            for event in events {
-                if tx_event.send(event).await.is_err() {
-                    return;
-                }
-            }
-        });
+        let poller = Poller {
+            client: self,
+            submission,
+            detach: background.detach,
+            tx_event,
+        };
+        tokio::spawn(poller.run(pending, response));
         Ok(ResponseStream {
             routing_affinity: None,
             rx_event,
-            upstream_request_id,
+            upstream_request_id: request_id,
             interrupt: None,
         })
     }
 
-    async fn submit(&self, submission: &Submission) -> Result<(Value, Option<String>), ApiError> {
+    async fn submit(
+        &self,
+        submission: &Submission,
+        window: BackgroundWindow,
+    ) -> Result<Submitted, ApiError> {
+        let submitted_at = SystemTime::now();
         let response = self
             .session
             .stream_encoded_json_with(
@@ -198,24 +227,138 @@ impl<T: HttpTransport + 'static> ResponsesClient<T> {
             })
             .await
             .map_err(ApiError::Transport)?;
-        Ok((parse_response(&bytes)?, request_id))
+        let response = parse_response(&bytes)?;
+        let id = response_id(&response).to_owned();
+        let status = response_status(&response).ok_or_else(|| unknown_status(&response))?;
+        Ok(Submitted {
+            pending: PendingResponse {
+                id,
+                window,
+                submitted_at,
+                status,
+            },
+            response,
+            request_id,
+        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Status {
-    Queued,
-    InProgress,
-    Completed,
-    Failed,
-    Incomplete,
-    Cancelled,
+/// Owns a submitted response until it finishes or its stream is dropped.
+struct Poller<T: HttpTransport> {
+    client: ResponsesClient<T>,
+    submission: Submission,
+    detach: CancellationToken,
+    tx_event: mpsc::Sender<Result<ResponseEvent, ApiError>>,
 }
 
-impl Status {
-    fn is_terminal(self) -> bool {
-        !matches!(self, Self::Queued | Self::InProgress)
+impl<T: HttpTransport + 'static> Poller<T> {
+    async fn run(self, mut pending: PendingResponse, mut response: Value) {
+        let mut delay = FIRST_POLL;
+        let mut resubmitted = false;
+        while !pending.status.is_terminal() {
+            let fetched = tokio::select! {
+                biased;
+                () = self.tx_event.closed() => return self.abandon(&pending.id).await,
+                fetched = self.fetch(&pending.id, delay) => fetched,
+            };
+            delay = (delay * 2).min(MAX_POLL);
+            let failure = match fetched {
+                Ok(next) => match response_status(&next) {
+                    Some(status) => {
+                        pending.status = status;
+                        response = next;
+                        continue;
+                    }
+                    None => unknown_status(&next),
+                },
+                Err(err) if is_transient(&err) => continue,
+                Err(err) if is_expired(&err) && !resubmitted => {
+                    resubmitted = true;
+                    match self.client.submit(&self.submission, pending.window).await {
+                        Ok(submitted) => {
+                            pending = submitted.pending;
+                            response = submitted.response;
+                            delay = FIRST_POLL;
+                            continue;
+                        }
+                        Err(err) => err,
+                    }
+                }
+                Err(err) => err,
+            };
+            let _ = self
+                .tx_event
+                .send(Err(without_retry(&pending.id, failure)))
+                .await;
+            return;
+        }
+        for event in terminal_events(pending.status, response) {
+            if self.tx_event.send(event).await.is_err() {
+                return;
+            }
+        }
     }
+
+    async fn fetch(&self, id: &str, delay: Duration) -> Result<Value, ApiError> {
+        tokio::time::sleep(delay).await;
+        let response = self
+            .client
+            .session
+            .execute(
+                Method::GET,
+                &format!("/responses/{id}"),
+                self.submission.headers.clone(),
+                /*body*/ None,
+            )
+            .await?;
+        parse_response(&response.body)
+    }
+
+    /// The turn no longer wants the response, unless the process is detaching from it.
+    async fn abandon(&self, id: &str) {
+        if self.detach.is_cancelled() {
+            return;
+        }
+        if let Err(err) = self
+            .client
+            .session
+            .execute(
+                Method::POST,
+                &format!("/responses/{id}/cancel"),
+                self.submission.headers.clone(),
+                /*body*/ None,
+            )
+            .await
+        {
+            tracing::warn!("failed to cancel background response {id}: {err}");
+        }
+    }
+}
+
+/// Polling outlives brief outages; there is no client deadline.
+fn is_transient(err: &ApiError) -> bool {
+    match err {
+        ApiError::Transport(TransportError::Http { status, .. }) => {
+            status.is_server_error()
+                || *status == StatusCode::TOO_MANY_REQUESTS
+                || *status == StatusCode::REQUEST_TIMEOUT
+        }
+        ApiError::Transport(
+            TransportError::Timeout
+            | TransportError::Connection(_)
+            | TransportError::Network(_)
+            | TransportError::RetryLimit,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// The stored response is gone, so the request has to be submitted again.
+fn is_expired(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Transport(TransportError::Http { status, .. }) if *status == StatusCode::NOT_FOUND
+    )
 }
 
 fn parse_response(bytes: &[u8]) -> Result<Value, ApiError> {
@@ -230,21 +373,26 @@ fn response_id(response: &Value) -> &str {
     response.get("id").and_then(Value::as_str).unwrap_or("")
 }
 
-fn response_status(response: &Value) -> Option<Status> {
-    match response.get("status")?.as_str()? {
-        "queued" => Some(Status::Queued),
-        "in_progress" => Some(Status::InProgress),
-        "completed" => Some(Status::Completed),
-        "failed" => Some(Status::Failed),
-        "incomplete" => Some(Status::Incomplete),
-        "cancelled" => Some(Status::Cancelled),
-        _ => None,
+fn response_status(response: &Value) -> Option<BackgroundStatus> {
+    serde_json::from_value(response.get("status")?.clone()).ok()
+}
+
+fn unknown_status(response: &Value) -> ApiError {
+    ApiError::InvalidRequest {
+        message: format!(
+            "Background response {} has unknown status {}.",
+            response_id(response),
+            response.get("status").unwrap_or(&Value::Null)
+        ),
     }
 }
 
 /// Replays a finished Response through the streaming event parser so both
 /// transports produce identical events and errors.
-fn terminal_events(status: Status, response: Value) -> Vec<Result<ResponseEvent, ApiError>> {
+fn terminal_events(
+    status: BackgroundStatus,
+    response: Value,
+) -> Vec<Result<ResponseEvent, ApiError>> {
     let id = response_id(&response).to_owned();
     let mut events = vec![stream_event("response.created", &response)];
     let items = response
@@ -253,7 +401,10 @@ fn terminal_events(status: Status, response: Value) -> Vec<Result<ResponseEvent,
         .into_iter()
         .flatten()
         .filter(|item| item.get("status").and_then(Value::as_str) != Some("incomplete"));
-    if matches!(status, Status::Completed | Status::Incomplete) {
+    if matches!(
+        status,
+        BackgroundStatus::Completed | BackgroundStatus::Incomplete
+    ) {
         events.extend(items.map(|item| {
             parse_stream_event(serde_json::json!({
                 "type": "response.output_item.done",
@@ -262,13 +413,13 @@ fn terminal_events(status: Status, response: Value) -> Vec<Result<ResponseEvent,
         }));
     }
     events.push(match status {
-        Status::Completed => stream_event("response.completed", &response),
-        Status::Incomplete => stream_event("response.incomplete", &response),
-        Status::Failed => stream_event("response.failed", &response),
-        Status::Cancelled => Err(ApiError::InvalidRequest {
+        BackgroundStatus::Completed => stream_event("response.completed", &response),
+        BackgroundStatus::Incomplete => stream_event("response.incomplete", &response),
+        BackgroundStatus::Failed => stream_event("response.failed", &response),
+        BackgroundStatus::Cancelled => Err(ApiError::InvalidRequest {
             message: format!("Background response {id} was cancelled."),
         }),
-        Status::Queued | Status::InProgress => {
+        BackgroundStatus::Queued | BackgroundStatus::InProgress => {
             unreachable!("only terminal responses produce events")
         }
     });
@@ -289,7 +440,7 @@ fn parse_stream_event(event: Value) -> Result<Option<ResponseEvent>, ApiError> {
     process_responses_event(event).map_err(ResponsesEventError::into_api_error)
 }
 
-/// Retrying a finished background response would submit the work again.
+/// Retrying a submitted background response would submit the work again.
 fn without_retry(id: &str, err: ApiError) -> ApiError {
     match err {
         ApiError::Retryable { .. }
