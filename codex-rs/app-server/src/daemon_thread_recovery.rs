@@ -31,10 +31,15 @@ pub(crate) async fn snapshot(
 /// Consume the handoff before serving requests, then restore runtimes in the background.
 pub(crate) async fn start_recovery(
     path: PathBuf,
+    codex_home: PathBuf,
     processor: std::sync::Arc<crate::message_processor::MessageProcessor>,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
+    let sweep_home = codex_home.clone();
     let candidates = tokio::task::spawn_blocking(move || {
-        let candidates = daemon_recovery::read_snapshot(&path);
+        let candidates = daemon_recovery::read_snapshot(&path).map(|mut candidates| {
+            crate::background_threads::add_unclaimed_threads(&codex_home, &mut candidates);
+            candidates
+        });
         // Even malformed or temporarily unreadable snapshots belong to this generation only.
         match std::fs::remove_file(&path) {
             Ok(()) => candidates,
@@ -46,5 +51,6 @@ pub(crate) async fn start_recovery(
     .map_err(io::Error::other)??;
     Ok(tokio::spawn(async move {
         processor.restore_daemon_threads(candidates).await;
+        crate::background_threads::sweep(sweep_home, processor).await;
     }))
 }

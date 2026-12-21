@@ -2,12 +2,14 @@
 
 mod backend;
 mod background_command;
+mod background_handoff;
 #[cfg(windows)]
 pub use backend::windows::DetachedLaunchRestricted;
 #[cfg(windows)]
 pub use backend::windows::is_elevated;
 #[cfg(windows)]
 use backend::windows::try_lock_file;
+pub use background_handoff::hand_off_background_threads;
 mod client;
 mod diagnostics;
 mod install_lock;

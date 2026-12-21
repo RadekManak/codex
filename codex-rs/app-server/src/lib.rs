@@ -101,6 +101,7 @@ mod app_info;
 mod app_server_tracing;
 mod attestation;
 mod auth_mode;
+mod background_threads;
 mod bespoke_event_handling;
 mod code_mode_host;
 mod codex_home_metrics;
@@ -1042,6 +1043,8 @@ pub async fn run_main_with_transport_options(
     });
 
     let recovery_file = daemon_recovery_file_path(&config.codex_home);
+    let background_codex_home = config.codex_home.to_path_buf();
+    let background_handoff = !managed_daemon && config.features.enabled(Feature::DaemonAutoStart);
     let daemon_settings_file = managed_daemon.then(|| {
         config
             .codex_home
@@ -1098,6 +1101,7 @@ pub async fn run_main_with_transport_options(
             let recovery_task = if managed_daemon {
                 match daemon_thread_recovery::start_recovery(
                     recovery_file.clone(),
+                    background_codex_home.clone(),
                     Arc::clone(&processor),
                 )
                 .await
@@ -1368,6 +1372,9 @@ pub async fn run_main_with_transport_options(
                 connection_cleanup_tasks.drain().await;
                 processor.drain_background_tasks().await;
                 processor.shutdown_threads().await;
+                if background_handoff {
+                    background_threads::hand_off(background_codex_home).await;
+                }
             } else {
                 connection_cleanup_tasks.abort();
             }

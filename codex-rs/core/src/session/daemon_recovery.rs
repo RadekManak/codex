@@ -38,6 +38,10 @@ impl Session {
     pub(crate) async fn interrupted_turn(
         &self,
     ) -> Option<(String, crate::TurnStartOptions, TurnEnvironmentSelection)> {
+        // Its background response keeps running and the turn resumes by collecting it.
+        if super::background::waiting_turn(self).await {
+            return None;
+        }
         let active = self.active_turn.lock().await;
         let running = active.as_ref()?.running()?;
         if !running.is_recovery_candidate() {

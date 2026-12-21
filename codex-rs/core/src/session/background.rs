@@ -9,12 +9,14 @@
 //! An interrupt cancels it and clears both. Shutdown leaves it running, keeps both, and stops
 //! the turn without a terminal event, so the next process that loads the thread recovers the
 //! turn under its original ID and polls the stored response instead of submitting again.
+//! The process polling a response claims its marker, so two processes never poll the same one.
 
 use super::Session;
 use super::step_settings::ResolvedStepSettings;
 use super::step_settings::StepSettings;
 use super::turn_context::TurnContext;
 use crate::background_responses::BackgroundMarker;
+use crate::background_responses::MarkerClaim;
 use codex_api::BackgroundObserver;
 use codex_api::BackgroundRequest;
 use codex_api::BackgroundUpdate;
@@ -29,6 +31,7 @@ use codex_protocol::protocol::WorldStateItem;
 use codex_protocol::turn_input::SuspendTurnOutcome;
 use serde::Deserialize;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -78,6 +81,8 @@ struct ThreadBackground {
     /// Cancelled when the thread should leave its pending responses running
     /// rather than cancel them as an interrupt does.
     detach: CancellationToken,
+    /// Held while this process polls the thread's pending response.
+    claim: std::sync::Mutex<Option<MarkerClaim>>,
 }
 
 fn state(session: &Session) -> Arc<ThreadBackground> {
@@ -127,6 +132,7 @@ pub(super) fn restore(session: &Session, items: &[RolloutItem]) {
             record: tokio::sync::Mutex::new(record),
             reattach: std::sync::Mutex::new(reattach),
             detach: CancellationToken::new(),
+            claim: std::sync::Mutex::new(None),
         });
 }
 
@@ -144,14 +150,39 @@ fn unfinished(items: &[RolloutItem], turn_id: &str) -> bool {
 
 /// Recovers the turn whose background response outlived the previous process.
 pub(super) async fn reattach(session: &Arc<Session>) {
-    let Some(turn_id) = state(session)
+    let state = state(session);
+    let reattach = state
         .reattach
         .lock()
         .ok()
-        .and_then(|pending| pending.as_ref().map(|pending| pending.turn_id.clone()))
-    else {
+        .and_then(|pending| pending.clone());
+    let recorded = state
+        .record
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|record| record.pending.is_some());
+    if reattach.is_none() && !recorded {
+        return;
+    }
+    let config = session.get_config().await;
+    let codex_home = config.codex_home.to_path_buf();
+    let thread_id = session.thread_id.to_string();
+    let Some(Pending { turn_id, .. }) = reattach else {
+        // The turn ended without its marker being removed.
+        blocking(move || {
+            crate::background_responses::remove_unclaimed_marker(&codex_home, &thread_id)
+        })
+        .await;
         return;
     };
+    if !config.ephemeral && !take_claim(&state, codex_home, thread_id).await {
+        tracing::info!("another process is collecting this thread's background response");
+        if let Ok(mut pending) = state.reattach.lock() {
+            pending.take();
+        }
+        return;
+    }
     let options = session.recovered_turn_start_options(&turn_id).await;
     if let Err(error) = super::turn_input::handle_recovery(
         session,
@@ -289,6 +320,11 @@ async fn track(
     if !persist(session, record).await || turn_context.config.ephemeral {
         return;
     }
+    let codex_home = turn_context.config.codex_home.to_path_buf();
+    if !take_claim(state, codex_home.clone(), pending.thread_id.clone()).await {
+        tracing::warn!("another process claims this thread's background response marker");
+        return;
+    }
     let marker = BackgroundMarker {
         thread_id: pending.thread_id,
         turn_id: pending.turn_id,
@@ -297,7 +333,6 @@ async fn track(
         submitted_at: pending.submitted_at,
         rollout_path: session.current_rollout_path().await.ok().flatten(),
     };
-    let codex_home = turn_context.config.codex_home.to_path_buf();
     blocking(move || crate::background_responses::write_marker(&codex_home, &marker)).await;
 }
 
@@ -330,6 +365,43 @@ async fn release(
         crate::background_responses::remove_marker(&codex_home, &thread_id, &response_id)
     })
     .await;
+    drop_claim(state);
+}
+
+/// Claims the thread's marker unless this process already holds it.
+/// Returns false while another process holds it.
+async fn take_claim(state: &ThreadBackground, codex_home: PathBuf, thread_id: String) -> bool {
+    if state.claim.lock().is_ok_and(|claim| claim.is_some()) {
+        return true;
+    }
+    let claimed = tokio::task::spawn_blocking(move || {
+        crate::background_responses::claim(&codex_home, &thread_id)
+    })
+    .await;
+    match claimed {
+        Ok(Ok(Some(claim))) => {
+            if let Ok(mut held) = state.claim.lock() {
+                *held = Some(claim);
+            }
+            true
+        }
+        Ok(Ok(None)) => false,
+        // Without a working lock, polling is still better than abandoning the response.
+        Ok(Err(err)) => {
+            tracing::warn!("failed to claim background response marker: {err}");
+            true
+        }
+        Err(err) => {
+            tracing::warn!("background response claim task failed: {err}");
+            true
+        }
+    }
+}
+
+fn drop_claim(state: &ThreadBackground) {
+    if let Ok(mut claim) = state.claim.lock() {
+        claim.take();
+    }
 }
 
 /// Shuts the thread down. A turn waiting on a background response is stopped without a
@@ -340,7 +412,11 @@ pub(super) async fn shutdown(session: &Arc<Session>, submission_id: String) -> b
         match super::turn_suspension::suspend_turn_and_shutdown(session, submission_id.clone())
             .await
         {
-            Ok(SuspendTurnOutcome::Suspended { .. }) => return true,
+            Ok(SuspendTurnOutcome::Suspended { .. }) => {
+                // Another process may collect the response once this one lets go of it.
+                drop_claim(&state(session));
+                return true;
+            }
             Ok(SuspendTurnOutcome::NotActive | SuspendTurnOutcome::UnsupportedTask) => {}
             Err(error) => tracing::warn!(%error, "could not detach background turn"),
         }
@@ -349,7 +425,7 @@ pub(super) async fn shutdown(session: &Arc<Session>, submission_id: String) -> b
 }
 
 /// Whether the active root turn is waiting on a pending background response.
-async fn waiting_turn(session: &Session) -> bool {
+pub(super) async fn waiting_turn(session: &Session) -> bool {
     let Some(state) = session
         .services
         .session_extension_data

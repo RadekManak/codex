@@ -648,6 +648,11 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
 
         let processor_outgoing = Arc::clone(&outgoing_message_sender);
         let (processor_tx, mut processor_rx) = mpsc::channel::<ProcessorCommand>(channel_capacity);
+        let background_handoff = args
+            .config
+            .features
+            .enabled(codex_features::Feature::DaemonAutoStart)
+            .then(|| args.config.codex_home.to_path_buf());
         let mut processor_handle = tokio::spawn(async move {
             let (startup_warnings_tx, mut startup_warnings_rx) = mpsc::unbounded_channel();
             let processor = Arc::new(MessageProcessor::new(MessageProcessorArgs {
@@ -739,6 +744,9 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
             processor.clear_all_thread_listeners().await;
             processor.drain_background_tasks().await;
             processor.shutdown_threads().await;
+            if let Some(codex_home) = background_handoff {
+                crate::background_threads::hand_off(codex_home).await;
+            }
         });
         let mut pending_request_responses =
             HashMap::<RequestId, oneshot::Sender<PendingClientRequestResponse>>::new();
