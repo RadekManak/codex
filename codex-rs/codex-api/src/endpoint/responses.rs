@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use tracing::instrument;
 
+mod background;
+pub use background::BackgroundRequest;
+
 pub struct ResponsesClient<T: HttpTransport> {
     session: EndpointSession<T>,
     sse_telemetry: Option<Arc<dyn SseTelemetry>>,

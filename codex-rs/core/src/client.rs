@@ -659,6 +659,8 @@ pub(crate) struct SamplingOptions {
     pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
     pub(crate) reasoning_summary: ReasoningSummaryConfig,
     pub(crate) service_tier: Option<String>,
+    /// Background requests always use HTTP.
+    pub(crate) background: Option<codex_api::BackgroundRequest>,
 }
 
 enum WebsocketStreamOutcome {
@@ -2429,6 +2431,10 @@ impl ResponsesHttpExecutor<'_> {
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
             }
+            let background = sampling
+                .background
+                .clone()
+                .filter(|_| !is_guardian_reviewer(&responses_headers));
             if let Some(header_value) = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
                 &responses_headers,
@@ -2511,7 +2517,7 @@ impl ResponsesHttpExecutor<'_> {
             );
             let http_completed = turn_state.http.start_request();
             let stream_result = client
-                .stream_request_with_observer(request, options, |wire| {
+                .stream_request_with_background(request, options, background, |wire| {
                     inference_trace_attempt.record_started(
                         wire.clone(),
                         self.client
@@ -3068,6 +3074,7 @@ impl ModelClientSession {
                     reasoning_effort: effort,
                     reasoning_summary: summary,
                     service_tier,
+                    background: None,
                 },
                 responses_metadata,
                 /*warmup*/ true,
@@ -3125,6 +3132,7 @@ impl ModelClientSession {
                 reasoning_effort: effort,
                 reasoning_summary: summary,
                 service_tier,
+                background: None,
             },
             responses_metadata,
             inference_trace,
@@ -3145,7 +3153,9 @@ impl ModelClientSession {
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
             WireApi::Responses => {
-                if let Some(generation) = self.client.active_websocket_generation() {
+                if sampling.background.is_none()
+                    && let Some(generation) = self.client.active_websocket_generation()
+                {
                     if self.websocket_generation != generation {
                         self.websocket_session.reset(Some("other"));
                         self.websocket_generation = generation;

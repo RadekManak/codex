@@ -449,6 +449,7 @@ impl ContextManager {
                         }
                     }
                 }
+                RolloutItem::WorldState(state) if super::background::is_record(state) => {}
                 RolloutItem::WorldState(_) => {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);

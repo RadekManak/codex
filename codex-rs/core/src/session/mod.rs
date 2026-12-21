@@ -266,6 +266,7 @@ pub(crate) mod file_audio;
 pub(crate) use file_audio::FileAudioDurations;
 
 mod approved_plan;
+mod background;
 mod code_mode_warning;
 mod compaction_replacement;
 mod config_refresh;
@@ -1604,7 +1605,8 @@ fn unsupported_service_tier_warning(
     model_info: &ModelInfo,
 ) -> Option<String> {
     let service_tier = configured_service_tier.filter(|service_tier| {
-        features.service_tier_enabled(service_tier)
+        codex_protocol::background::BackgroundWindow::from_service_tier(service_tier).is_none()
+            && features.service_tier_enabled(service_tier)
             && *service_tier != SERVICE_TIER_DEFAULT_REQUEST_VALUE
             && !model_info.supports_service_tier(service_tier)
     })?;
@@ -2275,6 +2277,7 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         rollout_items: &[RolloutItem],
     ) -> Option<PreviousTurnSettings> {
+        background::restore(self, rollout_items);
         if let Some(history) = &self.realtime_history {
             let mut history = history.lock().await;
             history.observation_clock.restore(rollout_items);

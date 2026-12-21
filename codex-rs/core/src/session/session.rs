@@ -729,11 +729,20 @@ impl Session {
             &configuration.model_info_overrides,
         ))
         .await;
-        snapshot.service_tier = get_service_tier(
-            snapshot.service_tier.take(),
-            &configuration.original_config_do_not_use.features,
-            &model_info,
-        );
+        snapshot.service_tier = match snapshot.service_tier.take() {
+            // Background windows apply to any model, so the catalog does not list them.
+            Some(tier)
+                if codex_protocol::background::BackgroundWindow::from_service_tier(&tier)
+                    .is_some() =>
+            {
+                Some(tier)
+            }
+            tier => get_service_tier(
+                tier,
+                &configuration.original_config_do_not_use.features,
+                &model_info,
+            ),
+        };
         snapshot
     }
 

@@ -9,6 +9,7 @@ use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::manager::ModelsManager;
 use codex_otel::SessionTelemetry;
 use codex_protocol::RequestCountry;
+use codex_protocol::background::BackgroundWindow;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
@@ -59,6 +60,8 @@ pub(crate) struct ResolvedStepSettings {
     pub(crate) reasoning_summary: ReasoningSummary,
     /// Tier sent on requests, filtered by feature and model support.
     pub(crate) service_tier: Option<String>,
+    /// Background completion window selected through a `background-*` tier.
+    pub(crate) background: Option<BackgroundWindow>,
     /// MCP historically follows refreshed thread defaults. Preserve that behavior
     /// for older clients until this turn receives an explicit live reviewer update.
     pub(crate) mcp_approvals_reviewer_override: Option<ApprovalsReviewer>,
@@ -82,13 +85,20 @@ impl ResolvedStepSettings {
         let reasoning_summary = selected
             .reasoning_summary
             .unwrap_or(model_info.default_reasoning_summary);
-        let service_tier =
-            super::get_service_tier(selected.service_tier.clone(), features, &model_info);
+        let background = selected
+            .service_tier
+            .as_deref()
+            .and_then(BackgroundWindow::from_service_tier);
+        let service_tier = match background {
+            Some(_) => None,
+            None => super::get_service_tier(selected.service_tier.clone(), features, &model_info),
+        };
         Self {
             selected,
             model_info,
             reasoning_summary,
             service_tier,
+            background,
             mcp_approvals_reviewer_override: None,
         }
     }

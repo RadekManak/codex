@@ -1,0 +1,66 @@
+//! Responses API background completion windows.
+//!
+//! A thread selects a window through its `service_tier` setting with the
+//! pseudo-values `background-2h` or `background-8h`. Requests for that thread
+//! use the standard tier and let the API finish the response within the window.
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+pub enum BackgroundWindow {
+    #[serde(rename = "2h")]
+    TwoHours,
+    #[serde(rename = "8h")]
+    EightHours,
+}
+
+impl BackgroundWindow {
+    pub fn from_service_tier(service_tier: &str) -> Option<Self> {
+        match service_tier {
+            "background-2h" => Some(Self::TwoHours),
+            "background-8h" => Some(Self::EightHours),
+            _ => None,
+        }
+    }
+
+    /// The `service_tier` value that selects this window.
+    pub const fn service_tier(self) -> &'static str {
+        match self {
+            Self::TwoHours => "background-2h",
+            Self::EightHours => "background-8h",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn parses_only_background_pseudo_tiers() {
+        assert_eq!(
+            BackgroundWindow::from_service_tier("background-2h"),
+            Some(BackgroundWindow::TwoHours)
+        );
+        assert_eq!(
+            BackgroundWindow::from_service_tier("background-8h"),
+            Some(BackgroundWindow::EightHours)
+        );
+        for window in [BackgroundWindow::TwoHours, BackgroundWindow::EightHours] {
+            assert_eq!(
+                BackgroundWindow::from_service_tier(window.service_tier()),
+                Some(window)
+            );
+        }
+        assert_eq!(BackgroundWindow::from_service_tier("priority"), None);
+        assert_eq!(BackgroundWindow::from_service_tier("2h"), None);
+        assert_eq!(
+            serde_json::to_value(BackgroundWindow::EightHours).ok(),
+            Some(serde_json::json!("8h"))
+        );
+    }
+}

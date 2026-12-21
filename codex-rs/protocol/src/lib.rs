@@ -1,6 +1,7 @@
 pub mod account;
 mod agent_path;
 pub mod auth;
+pub mod background;
 mod budget_units;
 mod context_window_id;
 mod request_country;

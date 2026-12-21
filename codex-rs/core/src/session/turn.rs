@@ -3379,6 +3379,7 @@ async fn try_run_sampling_request(
     let mut resampling = crate::guardian::ResponseResampling::new(&sess, &prompt);
     let interrupt_at_boundary = SamplingInterrupt::enabled(&turn_context);
     let wait_for_output = audio_recovery.wait_for_output();
+    let background = super::background::request(&sess, &step_context.settings).await;
     let mut stream_request = async |prompt: Arc<Prompt>| {
         let send = client_session
             .open_model_response(
@@ -3389,6 +3390,7 @@ async fn try_run_sampling_request(
                     reasoning_effort: effort.clone(),
                     reasoning_summary: step_context.settings.reasoning_summary,
                     service_tier: step_context.settings.service_tier.clone(),
+                    background: background.clone(),
                 },
                 responses_metadata,
                 &inference_trace,
