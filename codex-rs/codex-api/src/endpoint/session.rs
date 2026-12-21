@@ -45,6 +45,10 @@ impl<T: HttpTransport> EndpointSession<T> {
         &self.provider
     }
 
+    pub(crate) fn auth(&self) -> &SharedAuthProvider {
+        &self.auth
+    }
+
     fn make_request(
         &self,
         method: &Method,

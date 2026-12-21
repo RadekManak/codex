@@ -715,6 +715,7 @@ pub(super) async fn submission_loop(
     config: Arc<Config>,
     rx_sub: Receiver<Box<Submission>>,
 ) {
+    super::background::reattach(&sess).await;
     let submissions = rx_sub.clone().peekable();
     tokio::pin!(submissions);
     // Session shutdown and tree shutdown both use the existing teardown handler.
@@ -1125,7 +1126,7 @@ pub(super) async fn submission_loop(
                         .await;
                     false
                 }
-                Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
+                Op::Shutdown => super::background::shutdown(&sess, sub.id.clone()).await,
                 Op::Review { review_request } => {
                     review(&sess, &config, sub.id.clone(), review_request).await;
                     false

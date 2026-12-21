@@ -30,6 +30,7 @@ use tracing::instrument;
 mod background;
 pub use background::BackgroundObserver;
 pub use background::BackgroundRequest;
+pub use background::BackgroundUpdate;
 pub use background::PendingResponse;
 
 pub struct ResponsesClient<T: HttpTransport> {

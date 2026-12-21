@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(not(test))]
@@ -43,8 +44,17 @@ const FIRST_POLL: Duration = Duration::from_secs(2);
 const FIRST_POLL: Duration = Duration::from_millis(10);
 const MAX_POLL: Duration = Duration::from_secs(60);
 
-/// Receives the pending response after submission and after every poll.
-pub type BackgroundObserver = Arc<dyn Fn(PendingResponse) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Receives every change to a background response the request owns.
+pub type BackgroundObserver = Arc<dyn Fn(BackgroundUpdate) -> BoxFuture<'static, ()> + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackgroundUpdate {
+    /// The response was submitted or polled.
+    Status(PendingResponse),
+    /// The request is done with the response: delivered, failed or cancelled.
+    /// Not sent when the request detaches and leaves the response running.
+    Released { id: String },
+}
 
 /// Per-request background settings chosen by the thread.
 #[derive(Clone)]
@@ -56,6 +66,9 @@ pub struct BackgroundRequest {
     /// later process to collect. Otherwise dropping the stream cancels it.
     pub detach: CancellationToken,
     pub observer: Option<BackgroundObserver>,
+    /// A response submitted earlier, possibly by another process, to poll instead of
+    /// submitting the request. The request is still encoded for an expiry resubmit.
+    pub existing: Option<PendingResponse>,
 }
 
 /// A submitted background response that has not been delivered yet.
@@ -185,24 +198,26 @@ impl<T: HttpTransport + 'static> ResponsesClient<T> {
     ) -> Result<ResponseStream, ApiError> {
         let submission = Submission::new(request, options, &background)?;
         on_encoded(submission.body.shared_bytes());
-        let Submitted {
-            pending,
-            response,
-            request_id,
-        } = self.submit(&submission, background.window).await?;
         let (tx_event, rx_event) = mpsc::channel(16);
+        let (tx_started, rx_started) = oneshot::channel();
         let poller = Poller {
             client: self,
             submission,
+            window: background.window,
             detach: background.detach,
             observer: background.observer,
             tx_event,
         };
-        tokio::spawn(poller.run(pending, response));
+        // The submission runs in the poller task so a response created while this
+        // future is dropped is still owned, and cancelled unless detached.
+        tokio::spawn(poller.start(background.existing, tx_started));
+        let upstream_request_id = rx_started.await.map_err(|_| {
+            ApiError::Stream("background submission stopped unexpectedly".to_string())
+        })??;
         Ok(ResponseStream {
             routing_affinity: None,
             rx_event,
-            upstream_request_id: request_id,
+            upstream_request_id,
             interrupt: None,
         })
     }
@@ -254,15 +269,50 @@ impl<T: HttpTransport + 'static> ResponsesClient<T> {
 struct Poller<T: HttpTransport> {
     client: ResponsesClient<T>,
     submission: Submission,
+    window: BackgroundWindow,
     detach: CancellationToken,
     observer: Option<BackgroundObserver>,
     tx_event: mpsc::Sender<Result<ResponseEvent, ApiError>>,
 }
 
+/// How the poller let go of its response.
+enum Outcome {
+    /// Names the last response submitted, which an expiry resubmit replaces.
+    Released(String),
+    Detached,
+}
+
 impl<T: HttpTransport + 'static> Poller<T> {
-    async fn run(self, mut pending: PendingResponse, mut response: Value) {
+    async fn start(
+        self,
+        existing: Option<PendingResponse>,
+        started: oneshot::Sender<Result<Option<String>, ApiError>>,
+    ) {
+        let (pending, response) = match existing {
+            Some(pending) => {
+                let _ = started.send(Ok(None));
+                (pending, Value::Null)
+            }
+            None => match self.client.submit(&self.submission, self.window).await {
+                Ok(submitted) => {
+                    let _ = started.send(Ok(submitted.request_id));
+                    (submitted.pending, submitted.response)
+                }
+                Err(err) => {
+                    let _ = started.send(Err(err));
+                    return;
+                }
+            },
+        };
+        if let Outcome::Released(id) = self.run(pending, response).await {
+            self.update(BackgroundUpdate::Released { id }).await;
+        }
+    }
+
+    async fn run(&self, mut pending: PendingResponse, mut response: Value) -> Outcome {
         let mut delay = FIRST_POLL;
         let mut resubmitted = false;
+        let mut refreshed_auth = false;
         self.notify(&pending).await;
         while !pending.status.is_terminal() {
             let fetched = tokio::select! {
@@ -274,6 +324,7 @@ impl<T: HttpTransport + 'static> Poller<T> {
             let failure = match fetched {
                 Ok(next) => match response_status(&next) {
                     Some(status) => {
+                        refreshed_auth = false;
                         pending.status = status;
                         response = next;
                         self.notify(&pending).await;
@@ -282,6 +333,13 @@ impl<T: HttpTransport + 'static> Poller<T> {
                     None => unknown_status(&next),
                 },
                 Err(err) if is_transient(&err) => continue,
+                Err(err) if is_unauthorized(&err) && !refreshed_auth => {
+                    refreshed_auth = true;
+                    if self.refresh_auth().await {
+                        continue;
+                    }
+                    err
+                }
                 Err(err) if is_expired(&err) && !resubmitted => {
                     resubmitted = true;
                     match self.client.submit(&self.submission, pending.window).await {
@@ -301,19 +359,31 @@ impl<T: HttpTransport + 'static> Poller<T> {
                 .tx_event
                 .send(Err(without_retry(&pending.id, failure)))
                 .await;
-            return;
+            return Outcome::Released(pending.id);
         }
         for event in terminal_events(pending.status, response) {
             if self.tx_event.send(event).await.is_err() {
-                return;
+                break;
             }
         }
+        Outcome::Released(pending.id)
     }
 
     async fn notify(&self, pending: &PendingResponse) {
+        self.update(BackgroundUpdate::Status(pending.clone())).await;
+    }
+
+    async fn update(&self, update: BackgroundUpdate) {
         if let Some(observer) = &self.observer {
-            observer(pending.clone()).await;
+            observer(update).await;
         }
+    }
+
+    /// Long polls outlive access tokens; refresh once per rejection streak.
+    async fn refresh_auth(&self) -> bool {
+        let auth = self.client.session.auth();
+        let rejected = auth.to_auth_headers().unwrap_or_default();
+        auth.refresh_after_unauthorized(rejected).await
     }
 
     async fn fetch(&self, id: &str, delay: Duration) -> Result<Value, ApiError> {
@@ -332,9 +402,9 @@ impl<T: HttpTransport + 'static> Poller<T> {
     }
 
     /// The turn no longer wants the response, unless the process is detaching from it.
-    async fn abandon(&self, id: &str) {
+    async fn abandon(&self, id: &str) -> Outcome {
         if self.detach.is_cancelled() {
-            return;
+            return Outcome::Detached;
         }
         if let Err(err) = self
             .client
@@ -349,6 +419,7 @@ impl<T: HttpTransport + 'static> Poller<T> {
         {
             tracing::warn!("failed to cancel background response {id}: {err}");
         }
+        Outcome::Released(id.to_owned())
     }
 }
 
@@ -368,6 +439,13 @@ fn is_transient(err: &ApiError) -> bool {
         ) => true,
         _ => false,
     }
+}
+
+fn is_unauthorized(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Transport(TransportError::Http { status, .. }) if *status == StatusCode::UNAUTHORIZED
+    )
 }
 
 /// The stored response is gone, so the request has to be submitted again.

@@ -35,6 +35,7 @@ fn background() -> BackgroundRequest {
         continuation_id: "thread-1".into(),
         detach: CancellationToken::new(),
         observer: None,
+        existing: None,
     }
 }
 
@@ -136,6 +137,13 @@ impl crate::AuthProvider for NoAuth {
 }
 
 fn client(server: &MockServer) -> ResponsesClient<codex_http_client::ReqwestTransport> {
+    client_with_auth(server, Arc::new(NoAuth))
+}
+
+fn client_with_auth(
+    server: &MockServer,
+    auth: crate::auth::SharedAuthProvider,
+) -> ResponsesClient<codex_http_client::ReqwestTransport> {
     let transport = codex_http_client::ReqwestTransport::from_http_client(
         codex_http_client::HttpClientBuilder::new()
             .build_direct()
@@ -155,7 +163,7 @@ fn client(server: &MockServer) -> ResponsesClient<codex_http_client::ReqwestTran
         },
         stream_idle_timeout: Duration::from_secs(5),
     };
-    ResponsesClient::new(transport, provider, std::sync::Arc::new(NoAuth))
+    ResponsesClient::new(transport, provider, auth)
 }
 
 fn state(id: &str, status: &str) -> Value {
@@ -199,6 +207,34 @@ async fn start(server: &MockServer, detach: CancellationToken) -> ResponseStream
         .expect("submit background request")
 }
 
+type Seen = Arc<std::sync::Mutex<Vec<BackgroundUpdate>>>;
+
+fn recording_observer() -> (BackgroundObserver, Seen) {
+    let seen = Seen::default();
+    let observer: BackgroundObserver = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |update| {
+            seen.lock().expect("observer lock").push(update);
+            Box::pin(async {})
+        })
+    };
+    (observer, seen)
+}
+
+fn statuses(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .expect("observer lock")
+        .iter()
+        .map(|update| match update {
+            BackgroundUpdate::Status(pending) => serde_json::to_value(pending.status)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            BackgroundUpdate::Released { .. } => "released".to_string(),
+        })
+        .collect()
+}
+
 async fn drain(mut stream: ResponseStream) -> Vec<Result<ResponseEvent, ApiError>> {
     let mut events = Vec::new();
     while let Some(event) = stream.rx_event.recv().await {
@@ -240,14 +276,7 @@ async fn polls_until_finished_and_delivers_output_once() {
     .await;
     mount(&server, "GET", poll, 1, json_response(completed("resp_1"))).await;
 
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let observer: BackgroundObserver = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |pending: PendingResponse| {
-            seen.lock().expect("observer lock").push(pending.status);
-            Box::pin(async {})
-        })
-    };
+    let (observer, seen) = recording_observer();
     let stream = client(&server)
         .stream_request_with_background(
             request(),
@@ -265,12 +294,13 @@ async fn polls_until_finished_and_delivers_output_once() {
 
     assert_eq!(names(&events), vec!["created", "item", "completed"]);
     assert_eq!(
-        *seen.lock().expect("observer lock"),
+        statuses(&seen),
         vec![
-            BackgroundStatus::Queued,
-            BackgroundStatus::InProgress,
-            BackgroundStatus::InProgress,
-            BackgroundStatus::Completed,
+            "queued",
+            "in_progress",
+            "in_progress",
+            "completed",
+            "released"
         ]
     );
     assert_eq!(count(&server, "GET", poll).await, 4);
@@ -313,10 +343,29 @@ async fn expired_response_is_submitted_once_more() {
     )
     .await;
 
-    let events = drain(start(&server, CancellationToken::new()).await).await;
+    let (observer, seen) = recording_observer();
+    let stream = client(&server)
+        .stream_request_with_background(
+            request(),
+            ResponsesOptions::default(),
+            Some(BackgroundRequest {
+                observer: Some(observer),
+                ..background()
+            }),
+            |_| {},
+        )
+        .await
+        .expect("submit background request");
+    let events = drain(stream).await;
 
     assert_eq!(names(&events), vec!["created", "item", "completed"]);
     assert_eq!(count(&server, "POST", "/v1/responses").await, 2);
+    assert_eq!(
+        seen.lock().expect("observer lock").last(),
+        Some(&BackgroundUpdate::Released {
+            id: "resp_2".into()
+        })
+    );
 }
 
 #[tokio::test]
@@ -471,4 +520,185 @@ async fn detached_stream_leaves_the_response_running() {
         count(&server, "POST", "/v1/responses/resp_1/cancel").await,
         0
     );
+}
+
+#[tokio::test]
+async fn existing_response_is_polled_without_submitting() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_old",
+        1,
+        json_response(completed("resp_old")),
+    )
+    .await;
+    let (observer, seen) = recording_observer();
+    let submitted_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let stream = client(&server)
+        .stream_request_with_background(
+            request(),
+            ResponsesOptions::default(),
+            Some(BackgroundRequest {
+                observer: Some(observer),
+                existing: Some(PendingResponse {
+                    id: "resp_old".into(),
+                    window: BackgroundWindow::TwoHours,
+                    submitted_at,
+                    status: BackgroundStatus::InProgress,
+                }),
+                ..background()
+            }),
+            |_| {},
+        )
+        .await
+        .expect("reattach background request");
+
+    let events = drain(stream).await;
+
+    assert_eq!(names(&events), vec!["created", "item", "completed"]);
+    assert_eq!(count(&server, "POST", "/v1/responses").await, 0);
+    assert_eq!(
+        statuses(&seen),
+        vec!["in_progress", "completed", "released"]
+    );
+    let first = seen.lock().expect("observer lock")[0].clone();
+    assert_eq!(
+        first,
+        BackgroundUpdate::Status(PendingResponse {
+            id: "resp_old".into(),
+            window: BackgroundWindow::TwoHours,
+            submitted_at,
+            status: BackgroundStatus::InProgress,
+        })
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_request_during_submission_cancels_the_response() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")).set_delay(Duration::from_millis(200)),
+    )
+    .await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses/resp_1/cancel",
+        1,
+        json_response(state("resp_1", "cancelled")),
+    )
+    .await;
+
+    let submit = client(&server).stream_request_with_background(
+        request(),
+        ResponsesOptions::default(),
+        Some(background()),
+        |_| {},
+    );
+    let dropped = tokio::time::timeout(Duration::from_millis(50), submit).await;
+
+    assert!(dropped.is_err(), "submission should still be in flight");
+    assert_eq!(
+        wait_for(&server, "POST", "/v1/responses/resp_1/cancel").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn detached_stream_is_not_released() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    mount(
+        &server,
+        "GET",
+        "/v1/responses/resp_1",
+        1000,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    let (observer, seen) = recording_observer();
+    let detach = CancellationToken::new();
+    let stream = client(&server)
+        .stream_request_with_background(
+            request(),
+            ResponsesOptions::default(),
+            Some(BackgroundRequest {
+                observer: Some(observer),
+                detach: detach.clone(),
+                ..background()
+            }),
+            |_| {},
+        )
+        .await
+        .expect("submit background request");
+    wait_for(&server, "GET", "/v1/responses/resp_1").await;
+    detach.cancel();
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(
+        !statuses(&seen).contains(&"released".to_string()),
+        "a detached response stays owned by the record"
+    );
+}
+
+struct RefreshingAuth {
+    refreshes: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::AuthProvider for RefreshingAuth {
+    fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), crate::AuthError> {
+        Ok(())
+    }
+
+    fn refresh_after_unauthorized(&self, _rejected: HeaderMap) -> crate::AuthRefreshFuture<'_> {
+        self.refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn unauthorized_poll_refreshes_auth_and_keeps_polling() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "POST",
+        "/v1/responses",
+        1,
+        json_response(state("resp_1", "queued")),
+    )
+    .await;
+    let poll = "/v1/responses/resp_1";
+    mount(&server, "GET", poll, 1, ResponseTemplate::new(401)).await;
+    mount(&server, "GET", poll, 1, json_response(completed("resp_1"))).await;
+    let auth = Arc::new(RefreshingAuth {
+        refreshes: Default::default(),
+    });
+
+    let stream = client_with_auth(&server, auth.clone())
+        .stream_request_with_background(
+            request(),
+            ResponsesOptions::default(),
+            Some(background()),
+            |_| {},
+        )
+        .await
+        .expect("submit background request");
+    let events = drain(stream).await;
+
+    assert_eq!(names(&events), vec!["created", "item", "completed"]);
+    assert_eq!(auth.refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

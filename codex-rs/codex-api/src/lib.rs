@@ -94,6 +94,7 @@ pub use crate::endpoint::SearchClient;
 pub use crate::endpoint::get_current_user_usage;
 pub use crate::endpoint::responses::BackgroundObserver;
 pub use crate::endpoint::responses::BackgroundRequest;
+pub use crate::endpoint::responses::BackgroundUpdate;
 pub use crate::endpoint::responses::PendingResponse;
 pub use crate::endpoint::session_update_session_json;
 pub use crate::error::ApiError;
